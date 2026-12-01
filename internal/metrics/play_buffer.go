@@ -31,7 +31,7 @@ func NewPlayBuffer(st *store.Store) *PlayBuffer {
 	return pb
 }
 
-// ShouldCount filters out partial Range seek requests and rapid duplicate hits from the same IP.
+// Record filters out partial Range seek requests and rapid duplicate hits from the same IP.
 func (pb *PlayBuffer) Record(songID, clientIP, rangeHeader string) {
 	if rangeHeader != "" && !strings.HasPrefix(rangeHeader, "bytes=0-") {
 		return
@@ -95,7 +95,9 @@ func (pb *PlayBuffer) flush() {
 	defer cancel()
 	if err := pb.st.BatchIncrementPlayStats(ctx, batch); err != nil {
 		log.Printf("[metrics] batch update play stats failed: %v", err)
+		return
 	}
+	log.Printf("[metrics] flushed play_stats songs=%d", len(batch))
 }
 
 func (pb *PlayBuffer) Close() {

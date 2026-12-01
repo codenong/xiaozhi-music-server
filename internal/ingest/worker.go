@@ -61,7 +61,7 @@ func New(cfg *config.Config, st *store.Store, idx *index.MemIndex, initialBytes 
 
 	for i := 0; i < cfg.DownloadWorkers; i++ {
 		ing.wg.Add(1)
-		go ing.worker()
+		go ing.worker(i + 1)
 	}
 	return ing, nil
 }
@@ -71,10 +71,16 @@ func cleanTmpDir(tmpDir string) {
 	if err != nil {
 		return
 	}
+	removed := 0
 	for _, e := range entries {
 		if !e.IsDir() && strings.HasSuffix(e.Name(), ".tmp") {
-			_ = os.Remove(filepath.Join(tmpDir, e.Name()))
+			if err := os.Remove(filepath.Join(tmpDir, e.Name())); err == nil {
+				removed++
+			}
 		}
+	}
+	if removed > 0 {
+		log.Printf("[ingest] cleaned %d orphaned tmp files from %s", removed, tmpDir)
 	}
 }
 
@@ -86,16 +92,19 @@ func dedupKey(req model.IngestRequest) string {
 }
 
 func (ing *Ingester) Enqueue(req model.IngestRequest) error {
+	key := dedupKey(req)
 	if req.Source != "" && req.SourceID != "" && ing.idx.HasSource(req.Source, req.SourceID) {
+		log.Printf("[ingest] skip already_indexed key=%s title=%q", key, req.Title)
 		return nil
 	}
-	key := dedupKey(req)
 	if _, loaded := ing.inFlight.LoadOrStore(key, struct{}{}); loaded {
+		log.Printf("[ingest] skip already_inflight key=%s title=%q", key, req.Title)
 		return nil
 	}
 
 	select {
 	case ing.queue <- req:
+		log.Printf("[ingest] enqueued key=%s title=%q artist=%q queue_len=%d", key, req.Title, req.Artist, len(ing.queue))
 		return nil
 	default:
 		ing.inFlight.Delete(key)
@@ -115,21 +124,23 @@ func (ing *Ingester) AdjustDiskBytes(delta int64) {
 	ing.totalBytes.Add(delta)
 }
 
-func (ing *Ingester) worker() {
+func (ing *Ingester) worker(workerID int) {
 	defer ing.wg.Done()
 	for req := range ing.queue {
 		key := dedupKey(req)
-		_, err, _ := ing.sf.Do(key, func() (any, error) {
-			return nil, ing.process(req)
+		_, err, shared := ing.sf.Do(key, func() (any, error) {
+			return nil, ing.process(workerID, req)
 		})
 		ing.inFlight.Delete(key)
 		if err != nil {
-			log.Printf("[ingest] failed key=%s title=%q: %v", key, req.Title, err)
+			log.Printf("[ingest] worker=%d failed key=%s title=%q shared=%v err=%v", workerID, key, req.Title, shared, err)
 		}
 	}
 }
 
-func (ing *Ingester) process(req model.IngestRequest) error {
+func (ing *Ingester) process(workerID int, req model.IngestRequest) error {
+	start := time.Now()
+	key := dedupKey(req)
 	ctx, cancel := context.WithTimeout(context.Background(), 95*time.Second)
 	defer cancel()
 
@@ -139,6 +150,7 @@ func (ing *Ingester) process(req model.IngestRequest) error {
 			return err
 		}
 		if exists {
+			log.Printf("[ingest] worker=%d skip db_exists key=%s", workerID, key)
 			return nil
 		}
 	}
@@ -147,6 +159,7 @@ func (ing *Ingester) process(req model.IngestRequest) error {
 	tmpPath := filepath.Join(ing.cfg.TmpDir(), id+".mp3.tmp")
 	finalPath := filepath.Join(ing.cfg.TracksDir(), id+".mp3")
 
+	log.Printf("[ingest] worker=%d downloading key=%s id=%s url=%s", workerID, key, id, req.URL)
 	size, err := ing.downloadAndVerify(ctx, req.URL, tmpPath)
 	if err != nil {
 		_ = os.Remove(tmpPath)
@@ -184,11 +197,14 @@ func (ing *Ingester) process(req model.IngestRequest) error {
 
 	ing.idx.Upsert(song)
 	newTotal := ing.totalBytes.Add(size)
+	log.Printf("[ingest] worker=%d saved id=%s key=%s title=%q size=%d elapsed=%s total_mb=%.2f",
+		workerID, id, key, song.Title, size, time.Since(start), float64(newTotal)/(1024*1024))
 
 	maxBytes := ing.cfg.MaxDiskBytes()
 	if maxBytes > 0 && newTotal > maxBytes {
 		targetBytes := int64(float64(maxBytes) * 0.90)
 		toFree := newTotal - targetBytes
+		log.Printf("[lru] triggered used_bytes=%d max_bytes=%d target_free_bytes=%d", newTotal, maxBytes, toFree)
 		evicted, err := ing.st.EvictLRU(ctx, toFree)
 		if err != nil {
 			log.Printf("[lru] evict failed: %v", err)
@@ -198,6 +214,8 @@ func (ing *Ingester) process(req model.IngestRequest) error {
 				ing.idx.Remove(ev.ID)
 				if rmErr := os.Remove(ev.FilePath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 					log.Printf("[lru] remove %s: %v", ev.FilePath, rmErr)
+				} else {
+					log.Printf("[lru] evicted id=%s size=%d path=%s", ev.ID, ev.FileSize, ev.FilePath)
 				}
 				freed += ev.FileSize
 			}

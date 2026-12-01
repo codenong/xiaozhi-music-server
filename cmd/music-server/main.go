@@ -57,40 +57,48 @@ CREATE TABLE IF NOT EXISTS playlist_items (
 `
 
 func main() {
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("load config: %v", err)
+		log.Fatalf("[boot] load config: %v", err)
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
-		log.Fatalf("create data dir: %v", err)
+		log.Fatalf("[boot] create data dir: %v", err)
 	}
 
+	log.Printf("[boot] config listen_addr=%s base_url=%s data_dir=%s max_disk_gb=%.2f download_workers=%d",
+		cfg.ListenAddr, cfg.BaseURL, cfg.DataDir, cfg.MaxDiskGB, cfg.DownloadWorkers)
+
+	schemaSource := "embedded"
 	schemaSQL := defaultSchemaSQL
 	if raw, err := os.ReadFile("schema.sql"); err == nil && len(raw) > 0 {
 		schemaSQL = string(raw)
+		schemaSource = "schema.sql"
 	}
+	log.Printf("[boot] initializing sqlite db=%s schema=%s", cfg.DBPath(), schemaSource)
 
 	st, err := store.Open(cfg.DBPath(), schemaSQL)
 	if err != nil {
-		log.Fatalf("open sqlite store: %v", err)
+		log.Fatalf("[boot] open sqlite store: %v", err)
 	}
 	defer st.Close()
 
 	songs, totalBytes, err := st.LoadAllSongs(context.Background())
 	if err != nil {
-		log.Fatalf("load songs into hot index: %v", err)
+		log.Fatalf("[boot] load songs into hot index: %v", err)
 	}
 
 	idx := index.New()
 	idx.Load(songs)
-	log.Printf("loaded %d songs (%.2f MB) into memory index", len(songs), float64(totalBytes)/(1024*1024))
+	log.Printf("[boot] loaded %d songs (%.2f MB) into memory index", len(songs), float64(totalBytes)/(1024*1024))
 
 	pb := metrics.NewPlayBuffer(st)
 	defer pb.Close()
 
 	ing, err := ingest.New(cfg, st, idx, totalBytes)
 	if err != nil {
-		log.Fatalf("init ingester: %v", err)
+		log.Fatalf("[boot] init ingester: %v", err)
 	}
 	defer ing.Close()
 
@@ -102,20 +110,21 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("xiaozhi-music-server listening on %s (base_url=%s)", cfg.ListenAddr, cfg.BaseURL)
+		log.Printf("[boot] xiaozhi-music-server listening on %s (base_url=%s)", cfg.ListenAddr, cfg.BaseURL)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("http server error: %v", err)
+			log.Fatalf("[http] server error: %v", err)
 		}
 	}()
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	<-sigCh
+	sig := <-sigCh
 
-	log.Println("shutting down gracefully...")
+	log.Printf("[shutdown] received signal=%s, draining connections...", sig)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
-		log.Printf("http shutdown: %v", err)
+		log.Printf("[shutdown] http shutdown: %v", err)
 	}
+	log.Println("[shutdown] completed")
 }

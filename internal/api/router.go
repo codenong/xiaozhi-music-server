@@ -4,11 +4,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"xiaozhi-music-server/internal/config"
 	"xiaozhi-music-server/internal/index"
@@ -26,6 +29,64 @@ type Server struct {
 	pb  *metrics.PlayBuffer
 }
 
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+	bytes  int64
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	n, err := w.ResponseWriter.Write(b)
+	w.bytes += int64(n)
+	return n, err
+}
+
+// ReadFrom preserves Linux sendfile(2) zero-copy while counting streamed bytes.
+func (w *statusWriter) ReadFrom(r io.Reader) (int64, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+		n, err := rf.ReadFrom(r)
+		w.bytes += n
+		return n, err
+	}
+	n, err := io.Copy(w.ResponseWriter, r)
+	w.bytes += n
+	return n, err
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func loggingMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		sw := &statusWriter{ResponseWriter: w}
+		next.ServeHTTP(sw, r)
+		if sw.status == 0 {
+			sw.status = http.StatusOK
+		}
+		rng := r.Header.Get("Range")
+		if rng != "" {
+			log.Printf("[http] %s %s -> %d (%d bytes, %s) ip=%s range=%q",
+				r.Method, r.URL.RequestURI(), sw.status, sw.bytes, time.Since(start), clientAddr(r), rng)
+		} else {
+			log.Printf("[http] %s %s -> %d (%d bytes, %s) ip=%s",
+				r.Method, r.URL.RequestURI(), sw.status, sw.bytes, time.Since(start), clientAddr(r))
+		}
+	})
+}
+
 func NewRouter(cfg *config.Config, st *store.Store, idx *index.MemIndex, ing *ingest.Ingester, pb *metrics.PlayBuffer) http.Handler {
 	s := &Server{cfg: cfg, st: st, idx: idx, ing: ing, pb: pb}
 	mux := http.NewServeMux()
@@ -38,7 +99,7 @@ func NewRouter(cfg *config.Config, st *store.Store, idx *index.MemIndex, ing *in
 	mux.HandleFunc("GET /api/playlists/{pid}/next", s.handleNextPlaylistSong)
 	mux.HandleFunc("GET /health", s.handleHealth)
 
-	return mux
+	return loggingMiddleware(mux)
 }
 
 func (s *Server) toSongResponse(song *model.Song) model.SongResponse {
@@ -69,26 +130,31 @@ func (s *Server) handleSearchSongs(w http.ResponseWriter, r *http.Request) {
 	for _, song := range songs {
 		resp = append(resp, s.toSongResponse(song))
 	}
+	log.Printf("[search] q=%q artist=%q version=%q limit=%d hits=%d", q, artist, version, limit, len(resp))
 	writeJSON(w, http.StatusOK, map[string]any{"songs": resp})
 }
 
 func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	var req model.IngestRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		log.Printf("[api] ingest invalid json: %v", err)
 		writeError(w, http.StatusBadRequest, "invalid json payload")
 		return
 	}
 	if strings.TrimSpace(req.Title) == "" || strings.TrimSpace(req.URL) == "" {
+		log.Printf("[api] ingest missing required fields title=%q url=%q", req.Title, req.URL)
 		writeError(w, http.StatusBadRequest, "title and url are required")
 		return
 	}
 
 	if err := s.ing.Enqueue(req); err != nil {
 		if errors.Is(err, ingest.ErrQueueFull) {
+			log.Printf("[api] ingest rejected (queue full) title=%q source=%s:%s", req.Title, req.Source, req.SourceID)
 			w.Header().Set("Retry-After", "5")
 			writeError(w, http.StatusTooManyRequests, "ingest queue is full")
 			return
 		}
+		log.Printf("[api] ingest error: %v", err)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -105,20 +171,24 @@ func (s *Server) handleDeleteSong(w http.ResponseWriter, r *http.Request) {
 
 	filePath, fileSize, err := s.st.DeleteSong(r.Context(), id)
 	if errors.Is(err, sql.ErrNoRows) {
+		log.Printf("[api] delete not found id=%s", id)
 		writeError(w, http.StatusNotFound, "song not found")
 		return
 	}
 	if err != nil {
+		log.Printf("[api] delete failed id=%s: %v", id, err)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
 	s.idx.Remove(id)
 	if err := os.Remove(filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("[api] remove file failed path=%s: %v", filePath, err)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.ing.AdjustDiskBytes(-fileSize)
+	log.Printf("[api] deleted song id=%s size=%d path=%s", id, fileSize, filePath)
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "id": id})
 }
@@ -133,12 +203,14 @@ func (s *Server) handleStreamAudio(w http.ResponseWriter, r *http.Request) {
 
 	song, ok := s.idx.Get(id)
 	if !ok {
+		log.Printf("[audio] song not in index id=%s", id)
 		http.NotFound(w, r)
 		return
 	}
 
 	f, err := os.Open(song.FilePath)
 	if err != nil {
+		log.Printf("[audio] open file failed id=%s path=%s: %v", id, song.FilePath, err)
 		http.NotFound(w, r)
 		return
 	}
@@ -174,9 +246,11 @@ func (s *Server) handleCreatePlaylist(w http.ResponseWriter, r *http.Request) {
 
 	pid := model.NewID()
 	if err := s.st.CreatePlaylist(r.Context(), pid, req.SongIDs); err != nil {
+		log.Printf("[playlist] create failed: %v", err)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	log.Printf("[playlist] created pid=%s count=%d", pid, len(req.SongIDs))
 
 	writeJSON(w, http.StatusCreated, model.PlaylistCreateResponse{
 		PlaylistID: pid,
@@ -197,6 +271,7 @@ func (s *Server) handleNextPlaylistSong(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err != nil {
+		log.Printf("[playlist] next failed pid=%s: %v", pid, err)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
