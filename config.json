@@ -1,0 +1,7 @@
+{
+  "listen_addr": ":8090",
+  "base_url": "http://hpprobook.home:8090",
+  "data_dir": "/root/xiaozhi-server/data",
+  "max_disk_gb": 50,
+  "download_workers": 10
+}

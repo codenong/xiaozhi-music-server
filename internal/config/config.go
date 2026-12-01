@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"flag"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,9 +15,33 @@ type Config struct {
 	DataDir         string  `json:"data_dir"`
 	MaxDiskGB       float64 `json:"max_disk_gb"`
 	DownloadWorkers int     `json:"download_workers"`
+	ConfigFile      string  `json:"-"`
+}
+
+func resolveConfigPath(flagPath string) string {
+	if flagPath != "" {
+		return flagPath
+	}
+	if envPath := os.Getenv("CONFIG_FILE"); envPath != "" {
+		return envPath
+	}
+	if _, err := os.Stat("config.json"); err == nil {
+		return "config.json"
+	}
+	if exe, err := os.Executable(); err == nil {
+		cand := filepath.Join(filepath.Dir(exe), "config.json")
+		if _, err := os.Stat(cand); err == nil {
+			return cand
+		}
+	}
+	return ""
 }
 
 func Load() (*Config, error) {
+	var flagConfig string
+	flag.StringVar(&flagConfig, "config", "", "path to config.json")
+	flag.Parse()
+
 	cfg := &Config{
 		ListenAddr:      ":8090",
 		BaseURL:         "http://127.0.0.1:8090",
@@ -25,13 +50,18 @@ func Load() (*Config, error) {
 		DownloadWorkers: 10,
 	}
 
-	if cfgFile := os.Getenv("CONFIG_FILE"); cfgFile != "" {
+	if cfgFile := resolveConfigPath(flagConfig); cfgFile != "" {
 		raw, err := os.ReadFile(cfgFile)
 		if err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(raw, cfg); err != nil {
 			return nil, err
+		}
+		if abs, err := filepath.Abs(cfgFile); err == nil {
+			cfg.ConfigFile = abs
+		} else {
+			cfg.ConfigFile = cfgFile
 		}
 	}
 
