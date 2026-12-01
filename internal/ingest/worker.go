@@ -230,6 +230,12 @@ func (ing *Ingester) downloadAndVerify(ctx context.Context, rawURL, tmpPath stri
 	if err != nil {
 		return 0, err
 	}
+	httpReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+	httpReq.Header.Set("Accept", "*/*")
+	httpReq.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+	if httpReq.URL != nil && httpReq.URL.Scheme != "" && httpReq.URL.Host != "" {
+		httpReq.Header.Set("Referer", httpReq.URL.Scheme+"://"+httpReq.URL.Host+"/")
+	}
 	resp, err := ing.client.Do(httpReq)
 	if err != nil {
 		return 0, err
