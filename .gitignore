@@ -1,0 +1,7 @@
+data/
+*.db
+*.db-wal
+*.db-shm
+*.mp3
+*.tmp
+music-server
