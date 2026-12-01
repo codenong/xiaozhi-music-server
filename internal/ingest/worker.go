@@ -84,6 +84,14 @@ func cleanTmpDir(tmpDir string) {
 	}
 }
 
+func shardTrackPath(tracksDir, id string) string {
+	// id = 8-char hex timestamp + 16-char hex random; use random byte [8:10] for 256-way sharding.
+	if len(id) >= 10 {
+		return filepath.Join(tracksDir, id[8:10], id+".mp3")
+	}
+	return filepath.Join(tracksDir, id+".mp3")
+}
+
 func dedupKey(req model.IngestRequest) string {
 	if req.Source != "" && req.SourceID != "" {
 		return strings.ToLower(strings.TrimSpace(req.Source)) + ":" + strings.TrimSpace(req.SourceID)
@@ -157,13 +165,18 @@ func (ing *Ingester) process(workerID int, req model.IngestRequest) error {
 
 	id := model.NewID()
 	tmpPath := filepath.Join(ing.cfg.TmpDir(), id+".mp3.tmp")
-	finalPath := filepath.Join(ing.cfg.TracksDir(), id+".mp3")
+	finalPath := shardTrackPath(ing.cfg.TracksDir(), id)
 
 	log.Printf("[ingest] worker=%d downloading key=%s id=%s url=%s", workerID, key, id, req.URL)
 	size, err := ing.downloadAndVerify(ctx, req.URL, tmpPath)
 	if err != nil {
 		_ = os.Remove(tmpPath)
 		return err
+	}
+
+	if err := os.MkdirAll(filepath.Dir(finalPath), 0o755); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("create shard dir: %w", err)
 	}
 
 	if err := os.Rename(tmpPath, finalPath); err != nil {
