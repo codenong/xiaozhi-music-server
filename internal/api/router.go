@@ -227,7 +227,10 @@ func (s *Server) handleStreamAudio(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 
 	clientIP := clientAddr(r)
-	s.pb.Record(id, clientIP, r.Header.Get("Range"))
+	rng := r.Header.Get("Range")
+	log.Printf("[audio] stream start id=%s title=%q size=%d ip=%s range=%q ua=%q",
+		id, song.Title, stat.Size(), clientIP, rng, r.UserAgent())
+	s.pb.Record(id, clientIP, rng)
 
 	// http.ServeContent handles 206 Partial Content and delegates to sendfile(2) on Linux.
 	http.ServeContent(w, r, file, stat.ModTime(), f)

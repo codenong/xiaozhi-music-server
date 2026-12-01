@@ -242,8 +242,9 @@ func (ing *Ingester) downloadAndVerify(ctx context.Context, rawURL, tmpPath stri
 	}
 	defer resp.Body.Close()
 
+	ct := resp.Header.Get("Content-Type")
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("unexpected status %d", resp.StatusCode)
+		return 0, fmt.Errorf("unexpected status %d content_type=%q", resp.StatusCode, ct)
 	}
 
 	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
@@ -260,35 +261,38 @@ func (ing *Ingester) downloadAndVerify(ctx context.Context, rawURL, tmpPath stri
 		return 0, closeErr
 	}
 
+	headerHex, validMP3 := inspectMP3Header(tmpPath)
+	log.Printf("[ingest] http_result status=%d content_type=%q content_length=%d written=%d header_hex=%s valid_mp3=%v",
+		resp.StatusCode, ct, resp.ContentLength, written, headerHex, validMP3)
+
 	if resp.ContentLength > 0 && written != resp.ContentLength {
 		return 0, fmt.Errorf("incomplete download: got %d, expected %d", written, resp.ContentLength)
 	}
 	if written <= minMP3Bytes {
 		return 0, fmt.Errorf("file too small (%d bytes <= %d)", written, minMP3Bytes)
 	}
-
-	if !isValidMP3Header(tmpPath) {
-		return 0, errors.New("invalid MP3 header magic bytes")
+	if !validMP3 {
+		return 0, fmt.Errorf("invalid MP3 header magic bytes (header_hex=%s)", headerHex)
 	}
 	return written, nil
 }
 
-func isValidMP3Header(path string) bool {
+func inspectMP3Header(path string) (string, bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return false
+		return "", false
 	}
 	defer f.Close()
 
-	var hdr [3]byte
-	if _, err := io.ReadFull(f, hdr[:]); err != nil {
-		return false
+	var hdr [12]byte
+	n, err := io.ReadFull(f, hdr[:])
+	if err != nil && n < 3 {
+		return fmt.Sprintf("%x", hdr[:n]), false
 	}
+	hexStr := fmt.Sprintf("%x", hdr[:n])
 	// ID3v2 tag ("ID3") or MPEG audio frame sync (11 bits set: 0xFF 0xE0)
-	if hdr[0] == 'I' && hdr[1] == 'D' && hdr[2] == '3' {
-		return true
-	}
-	return hdr[0] == 0xFF && (hdr[1]&0xE0) == 0xE0
+	valid := (hdr[0] == 'I' && hdr[1] == 'D' && hdr[2] == '3') || (hdr[0] == 0xFF && (hdr[1]&0xE0) == 0xE0)
+	return hexStr, valid
 }
 
 func (ing *Ingester) Close() {
