@@ -4,4 +4,4 @@ data/
 *.db-shm
 *.mp3
 *.tmp
-music-server
+/music-server
