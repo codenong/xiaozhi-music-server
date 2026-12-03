@@ -180,6 +180,7 @@ func (ing *Ingester) SaveUpload(ctx context.Context, id string, body io.Reader, 
 	}
 	if !won {
 		// Another concurrent upload completed first; clean up our file and return existing ready song.
+		log.Printf("[upload] race lost (already ready) id=%s, removing duplicate file %s", id, finalPath)
 		_ = os.Remove(finalPath)
 		existing, getErr := ing.st.GetSongByID(ctx, id)
 		if getErr == nil {

@@ -239,6 +239,9 @@ func (s *Server) handleUploadSong(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	log.Printf("[upload] start id=%s ip=%s content_type=%q content_length=%d",
+		id, clientAddr(r), r.Header.Get("Content-Type"), r.ContentLength)
+
 	limitedBody := http.MaxBytesReader(w, r.Body, ingest.MaxUploadSize)
 	song, idempotent, err := s.ing.SaveUpload(r.Context(), id, limitedBody, r.ContentLength)
 	if err != nil {
@@ -260,7 +263,9 @@ func (s *Server) handleUploadSong(w http.ResponseWriter, r *http.Request) {
 
 	playURL := s.playURL(song)
 	if idempotent {
-		log.Printf("[upload] idempotent ready id=%s", id)
+		log.Printf("[upload] idempotent ready id=%s play_url=%s", id, playURL)
+	} else {
+		log.Printf("[upload] completed id=%s title=%q size=%d play_url=%s", id, song.Title, song.FileSize, playURL)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":   "ready",
