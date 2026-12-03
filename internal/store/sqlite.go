@@ -37,6 +37,11 @@ func Open(dbPath string, schemaSQL string) (*Store, error) {
 	writeDB.SetMaxOpenConns(1)
 	writeDB.SetMaxIdleConns(1)
 
+	if err := migrateSongsStatus(writeDB); err != nil {
+		_ = writeDB.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+
 	if _, err := writeDB.Exec(schemaSQL); err != nil {
 		_ = writeDB.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
@@ -54,6 +59,48 @@ func Open(dbPath string, schemaSQL string) (*Store, error) {
 	return &Store{readDB: readDB, writeDB: writeDB}, nil
 }
 
+// migrateSongsStatus adds status='ready' to existing songs tables created before status was introduced.
+func migrateSongsStatus(db *sql.DB) error {
+	var tableExists int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='songs'`).Scan(&tableExists); err != nil {
+		return err
+	}
+	if tableExists == 0 {
+		return nil
+	}
+
+	rows, err := db.Query(`PRAGMA table_info(songs)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	hasStatus := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == "status" {
+			hasStatus = true
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !hasStatus {
+		if _, err := db.Exec(`ALTER TABLE songs ADD COLUMN status TEXT NOT NULL DEFAULT 'ready'`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) Close() error {
 	var err1, err2 error
 	if s.readDB != nil {
@@ -68,8 +115,9 @@ func (s *Store) Close() error {
 func (s *Store) LoadAllSongs(ctx context.Context) ([]*model.Song, int64, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT id, title, artist, album, duration, version_tags, source, source_id,
-		       file_path, file_size, play_count, last_played_at, created_at
+		       status, file_path, file_size, play_count, last_played_at, created_at
 		FROM songs
+		WHERE status = 'ready'
 	`)
 	if err != nil {
 		return nil, 0, err
@@ -84,7 +132,7 @@ func (s *Store) LoadAllSongs(ctx context.Context) ([]*model.Song, int64, error) 
 		if err := rows.Scan(
 			&song.ID, &song.Title, &song.Artist, &song.Album, &song.Duration,
 			&song.VersionTags, &song.Source, &song.SourceID,
-			&song.FilePath, &song.FileSize, &song.PlayCount, &lastPlayed, &song.CreatedAt,
+			&song.Status, &song.FilePath, &song.FileSize, &song.PlayCount, &lastPlayed, &song.CreatedAt,
 		); err != nil {
 			return nil, 0, err
 		}
@@ -98,30 +146,68 @@ func (s *Store) LoadAllSongs(ctx context.Context) ([]*model.Song, int64, error) 
 	return songs, totalBytes, rows.Err()
 }
 
-func (s *Store) ExistsBySource(ctx context.Context, source, sourceID string) (bool, error) {
-	if source == "" || sourceID == "" {
-		return false, nil
-	}
-	var exists int
-	err := s.readDB.QueryRowContext(ctx,
-		`SELECT 1 FROM songs WHERE source = ? AND source_id = ? LIMIT 1`,
-		source, sourceID,
-	).Scan(&exists)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	return err == nil, err
-}
-
-func (s *Store) InsertSong(ctx context.Context, song *model.Song) error {
-	_, err := s.writeDB.ExecContext(ctx, `
-		INSERT INTO songs (id, title, artist, album, duration, version_tags, source, source_id, file_path, file_size, play_count, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+func (s *Store) PrepareOrGetSong(ctx context.Context, song *model.Song) (*model.Song, error) {
+	var out model.Song
+	var lastPlayed sql.NullTime
+	err := s.writeDB.QueryRowContext(ctx, `
+		INSERT INTO songs (id, title, artist, album, duration, version_tags, source, source_id, status, file_path, file_size, play_count, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', 0, 0, ?)
+		ON CONFLICT(source, source_id) DO UPDATE SET title = songs.title
+		RETURNING id, title, artist, album, duration, version_tags, source, source_id, status, file_path, file_size, play_count, last_played_at, created_at
 	`,
 		song.ID, song.Title, song.Artist, song.Album, song.Duration,
-		song.VersionTags, song.Source, song.SourceID, song.FilePath, song.FileSize, song.CreatedAt,
+		song.VersionTags, song.Source, song.SourceID, song.CreatedAt,
+	).Scan(
+		&out.ID, &out.Title, &out.Artist, &out.Album, &out.Duration,
+		&out.VersionTags, &out.Source, &out.SourceID,
+		&out.Status, &out.FilePath, &out.FileSize, &out.PlayCount, &lastPlayed, &out.CreatedAt,
 	)
-	return err
+	if err != nil {
+		return nil, err
+	}
+	if lastPlayed.Valid {
+		t := lastPlayed.Time
+		out.LastPlayedAt = &t
+	}
+	return &out, nil
+}
+
+func (s *Store) GetSongByID(ctx context.Context, id string) (*model.Song, error) {
+	var out model.Song
+	var lastPlayed sql.NullTime
+	err := s.readDB.QueryRowContext(ctx, `
+		SELECT id, title, artist, album, duration, version_tags, source, source_id,
+		       status, file_path, file_size, play_count, last_played_at, created_at
+		FROM songs WHERE id = ?
+	`, id).Scan(
+		&out.ID, &out.Title, &out.Artist, &out.Album, &out.Duration,
+		&out.VersionTags, &out.Source, &out.SourceID,
+		&out.Status, &out.FilePath, &out.FileSize, &out.PlayCount, &lastPlayed, &out.CreatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if lastPlayed.Valid {
+		t := lastPlayed.Time
+		out.LastPlayedAt = &t
+	}
+	return &out, nil
+}
+
+func (s *Store) MarkSongReady(ctx context.Context, id, filePath string, fileSize int64) (bool, error) {
+	res, err := s.writeDB.ExecContext(ctx, `
+		UPDATE songs
+		SET status = 'ready', file_path = ?, file_size = ?
+		WHERE id = ? AND status = 'pending'
+	`, filePath, fileSize, id)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected == 1, nil
 }
 
 func (s *Store) DeleteSong(ctx context.Context, id string) (string, int64, error) {
@@ -165,7 +251,7 @@ func (s *Store) BatchIncrementPlayStats(ctx context.Context, updates map[string]
 		        WHEN last_played_at IS NULL OR last_played_at < ? THEN ?
 		        ELSE last_played_at
 		    END
-		WHERE id = ?
+		WHERE id = ? AND status = 'ready'
 	`)
 	if err != nil {
 		return err
@@ -193,6 +279,7 @@ func (s *Store) EvictLRU(ctx context.Context, bytesToFree int64) ([]EvictedSong,
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, file_path, file_size
 		FROM songs
+		WHERE status = 'ready'
 		ORDER BY COALESCE(last_played_at, created_at) ASC
 		LIMIT 200
 	`)
@@ -282,11 +369,11 @@ func (s *Store) NextPlaylistSong(ctx context.Context, pid string) (*model.Song, 
 
 	var song model.Song
 	err = s.readDB.QueryRowContext(ctx, `
-		SELECT s.id, s.title, s.artist, s.album, s.duration, s.version_tags
+		SELECT s.id, s.title, s.artist, s.album, s.duration, s.version_tags, s.file_path
 		FROM playlist_items pi
 		JOIN songs s ON s.id = pi.song_id
-		WHERE pi.playlist_id = ? AND pi.position = ?
-	`, pid, pos).Scan(&song.ID, &song.Title, &song.Artist, &song.Album, &song.Duration, &song.VersionTags)
+		WHERE pi.playlist_id = ? AND pi.position = ? AND s.status = 'ready'
+	`, pid, pos).Scan(&song.ID, &song.Title, &song.Artist, &song.Album, &song.Duration, &song.VersionTags, &song.FilePath)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, true, nil
 	}
@@ -299,6 +386,6 @@ func (s *Store) NextPlaylistSong(ctx context.Context, pid string) (*model.Song, 
 func (s *Store) Stats(ctx context.Context) (int, int64, error) {
 	var count int
 	var total sql.NullInt64
-	err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM songs`).Scan(&count, &total)
+	err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM songs WHERE status = 'ready'`).Scan(&count, &total)
 	return count, total.Int64, err
 }

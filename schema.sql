@@ -11,15 +11,16 @@ CREATE TABLE IF NOT EXISTS songs (
     version_tags   TEXT NOT NULL DEFAULT 'original',
     source         TEXT NOT NULL,
     source_id      TEXT NOT NULL,
-    file_path      TEXT NOT NULL,
-    file_size      INTEGER NOT NULL,
+    status         TEXT NOT NULL DEFAULT 'pending',
+    file_path      TEXT NOT NULL DEFAULT '',
+    file_size      INTEGER NOT NULL DEFAULT 0,
     play_count     INTEGER NOT NULL DEFAULT 0,
     last_played_at DATETIME,
     created_at     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_songs_source ON songs(source, source_id);
-CREATE INDEX IF NOT EXISTS idx_songs_lru ON songs(COALESCE(last_played_at, created_at) ASC);
+CREATE INDEX IF NOT EXISTS idx_songs_lru ON songs(status, COALESCE(last_played_at, created_at) ASC);
 
 CREATE TABLE IF NOT EXISTS playlists (
     id          TEXT PRIMARY KEY,

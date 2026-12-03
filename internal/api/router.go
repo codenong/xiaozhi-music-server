@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -93,6 +94,7 @@ func NewRouter(cfg *config.Config, st *store.Store, idx *index.MemIndex, ing *in
 
 	mux.HandleFunc("GET /api/songs", s.handleSearchSongs)
 	mux.HandleFunc("POST /api/ingest", s.handleIngest)
+	mux.HandleFunc("POST /api/songs/{id}/upload", s.handleUploadSong)
 	mux.HandleFunc("DELETE /api/songs/{id}", s.handleDeleteSong)
 	mux.HandleFunc("GET /audio/{file}", s.handleStreamAudio)
 	mux.HandleFunc("POST /api/playlists", s.handleCreatePlaylist)
@@ -100,6 +102,39 @@ func NewRouter(cfg *config.Config, st *store.Store, idx *index.MemIndex, ing *in
 	mux.HandleFunc("GET /health", s.handleHealth)
 
 	return loggingMiddleware(mux)
+}
+
+func songExt(song *model.Song) string {
+	ext := strings.ToLower(filepath.Ext(song.FilePath))
+	if ext == "" {
+		return ".mp3"
+	}
+	return ext
+}
+
+func mimeForExt(ext string) string {
+	switch strings.ToLower(ext) {
+	case ".m4a", ".mp4":
+		return "audio/mp4"
+	case ".flac":
+		return "audio/flac"
+	case ".ogg":
+		return "audio/ogg"
+	case ".wav":
+		return "audio/wav"
+	case ".aac":
+		return "audio/aac"
+	case ".wma":
+		return "audio/x-ms-wma"
+	case ".aiff":
+		return "audio/aiff"
+	default:
+		return "audio/mpeg"
+	}
+}
+
+func (s *Server) playURL(song *model.Song) string {
+	return s.cfg.BaseURL + "/audio/" + song.ID + songExt(song)
 }
 
 func (s *Server) toSongResponse(song *model.Song) model.SongResponse {
@@ -110,7 +145,7 @@ func (s *Server) toSongResponse(song *model.Song) model.SongResponse {
 		Album:       song.Album,
 		Duration:    song.Duration,
 		VersionTags: song.VersionTags,
-		PlayURL:     s.cfg.BaseURL + "/audio/" + song.ID + ".mp3",
+		PlayURL:     s.playURL(song),
 	}
 }
 
@@ -141,25 +176,97 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid json payload")
 		return
 	}
-	if strings.TrimSpace(req.Title) == "" || strings.TrimSpace(req.URL) == "" {
-		log.Printf("[api] ingest missing required fields title=%q url=%q", req.Title, req.URL)
-		writeError(w, http.StatusBadRequest, "title and url are required")
+
+	title := strings.TrimSpace(req.Title)
+	source := strings.ToLower(strings.TrimSpace(req.Source))
+	sourceID := strings.TrimSpace(req.SourceID)
+	if title == "" || source == "" || sourceID == "" {
+		log.Printf("[api] ingest missing required fields title=%q source=%q source_id=%q", title, source, sourceID)
+		writeError(w, http.StatusBadRequest, "title, source and source_id are required")
 		return
 	}
 
-	if err := s.ing.Enqueue(req); err != nil {
-		if errors.Is(err, ingest.ErrQueueFull) {
-			log.Printf("[api] ingest rejected (queue full) title=%q source=%s:%s", req.Title, req.Source, req.SourceID)
-			w.Header().Set("Retry-After", "5")
-			writeError(w, http.StatusTooManyRequests, "ingest queue is full")
-			return
-		}
-		log.Printf("[api] ingest error: %v", err)
+	versionTags := strings.TrimSpace(req.VersionTags)
+	if versionTags == "" {
+		versionTags = "original"
+	}
+
+	song, err := s.st.PrepareOrGetSong(r.Context(), &model.Song{
+		ID:          model.NewID(),
+		Title:       title,
+		Artist:      strings.TrimSpace(req.Artist),
+		Album:       strings.TrimSpace(req.Album),
+		Duration:    req.Duration,
+		VersionTags: versionTags,
+		Source:      source,
+		SourceID:    sourceID,
+		Status:      "pending",
+		CreatedAt:   time.Now().UTC(),
+	})
+	if err != nil {
+		log.Printf("[api] ingest db error key=%s:%s: %v", source, sourceID, err)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted"})
+	if song.Status == "ready" {
+		s.idx.Upsert(song)
+		playURL := s.playURL(song)
+		log.Printf("[ingest] prepared key=%s:%s song_id=%s status=ready need_upload=false", source, sourceID, song.ID)
+		writeJSON(w, http.StatusOK, model.IngestResponse{
+			SongID:     song.ID,
+			NeedUpload: false,
+			UploadURL:  "",
+			PlayURL:    playURL,
+		})
+		return
+	}
+
+	uploadURL := s.cfg.BaseURL + "/api/songs/" + song.ID + "/upload"
+	log.Printf("[ingest] prepared key=%s:%s song_id=%s status=pending need_upload=true", source, sourceID, song.ID)
+	writeJSON(w, http.StatusOK, model.IngestResponse{
+		SongID:     song.ID,
+		NeedUpload: true,
+		UploadURL:  uploadURL,
+		PlayURL:    "",
+	})
+}
+
+func (s *Server) handleUploadSong(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "missing song id")
+		return
+	}
+
+	limitedBody := http.MaxBytesReader(w, r.Body, ingest.MaxUploadSize)
+	song, idempotent, err := s.ing.SaveUpload(r.Context(), id, limitedBody, r.ContentLength)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			log.Printf("[upload] song not found id=%s", id)
+			writeError(w, http.StatusNotFound, "song not found")
+			return
+		}
+		var upErr *ingest.UploadError
+		if errors.As(err, &upErr) {
+			log.Printf("[upload] rejected id=%s status=%d err=%s", id, upErr.Status, upErr.Msg)
+			writeError(w, upErr.Status, upErr.Msg)
+			return
+		}
+		log.Printf("[upload] failed id=%s: %v", id, err)
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	playURL := s.playURL(song)
+	if idempotent {
+		log.Printf("[upload] idempotent ready id=%s", id)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":   "ready",
+		"song_id":  song.ID,
+		"play_url": playURL,
+	})
 }
 
 func (s *Server) handleDeleteSong(w http.ResponseWriter, r *http.Request) {
@@ -182,10 +289,12 @@ func (s *Server) handleDeleteSong(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.idx.Remove(id)
-	if err := os.Remove(filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Printf("[api] remove file failed path=%s: %v", filePath, err)
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+	if filePath != "" {
+		if err := os.Remove(filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("[api] remove file failed path=%s: %v", filePath, err)
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	s.ing.AdjustDiskBytes(-fileSize)
 	log.Printf("[api] deleted song id=%s size=%d path=%s", id, fileSize, filePath)
@@ -195,11 +304,12 @@ func (s *Server) handleDeleteSong(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStreamAudio(w http.ResponseWriter, r *http.Request) {
 	file := r.PathValue("file")
-	if !strings.HasSuffix(file, ".mp3") {
+	ext := filepath.Ext(file)
+	if ext == "" {
 		http.NotFound(w, r)
 		return
 	}
-	id := strings.TrimSuffix(file, ".mp3")
+	id := strings.TrimSuffix(file, ext)
 
 	song, ok := s.idx.Get(id)
 	if !ok {
@@ -222,7 +332,7 @@ func (s *Server) handleStreamAudio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "audio/mpeg")
+	w.Header().Set("Content-Type", mimeForExt(filepath.Ext(song.FilePath)))
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 

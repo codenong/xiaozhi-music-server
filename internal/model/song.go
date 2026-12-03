@@ -16,6 +16,7 @@ type Song struct {
 	VersionTags  string     `json:"version_tags"`
 	Source       string     `json:"source"`
 	SourceID     string     `json:"source_id"`
+	Status       string     `json:"status"`
 	FilePath     string     `json:"-"`
 	FileSize     int64      `json:"file_size"`
 	PlayCount    int64      `json:"play_count"`
@@ -41,7 +42,13 @@ type IngestRequest struct {
 	VersionTags string `json:"version_tags"`
 	Source      string `json:"source"`
 	SourceID    string `json:"source_id"`
-	URL         string `json:"url"`
+}
+
+type IngestResponse struct {
+	SongID     string `json:"song_id"`
+	NeedUpload bool   `json:"need_upload"`
+	UploadURL  string `json:"upload_url"`
+	PlayURL    string `json:"play_url"`
 }
 
 type PlaylistCreateRequest struct {
