@@ -194,6 +194,15 @@ func (s *Store) GetSongByID(ctx context.Context, id string) (*model.Song, error)
 	return &out, nil
 }
 
+func (s *Store) ResetSongPending(ctx context.Context, id string) error {
+	_, err := s.writeDB.ExecContext(ctx, `
+		UPDATE songs
+		SET status = 'pending', file_path = '', file_size = 0
+		WHERE id = ?
+	`, id)
+	return err
+}
+
 func (s *Store) MarkSongReady(ctx context.Context, id, filePath string, fileSize int64) (bool, error) {
 	res, err := s.writeDB.ExecContext(ctx, `
 		UPDATE songs

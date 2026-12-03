@@ -210,16 +210,26 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if song.Status == "ready" {
-		s.idx.Upsert(song)
-		playURL := s.playURL(song)
-		log.Printf("[ingest] prepared key=%s:%s song_id=%s status=ready need_upload=false", source, sourceID, song.ID)
-		writeJSON(w, http.StatusOK, model.IngestResponse{
-			SongID:     song.ID,
-			NeedUpload: false,
-			UploadURL:  "",
-			PlayURL:    playURL,
-		})
-		return
+		if ingest.IsSongFileValid(song) {
+			s.idx.Upsert(song)
+			playURL := s.playURL(song)
+			log.Printf("[ingest] prepared key=%s:%s song_id=%s status=ready need_upload=false", source, sourceID, song.ID)
+			writeJSON(w, http.StatusOK, model.IngestResponse{
+				SongID:     song.ID,
+				NeedUpload: false,
+				UploadURL:  "",
+				PlayURL:    playURL,
+			})
+			return
+		}
+		log.Printf("[ingest] ready song missing or size mismatch key=%s:%s song_id=%s path=%s db_size=%d, resetting to pending",
+			source, sourceID, song.ID, song.FilePath, song.FileSize)
+		s.idx.Remove(song.ID)
+		if resetErr := s.st.ResetSongPending(r.Context(), song.ID); resetErr != nil {
+			log.Printf("[ingest] reset pending failed song_id=%s: %v", song.ID, resetErr)
+			writeError(w, http.StatusInternalServerError, resetErr.Error())
+			return
+		}
 	}
 
 	uploadURL := s.cfg.BaseURL + "/api/songs/" + song.ID + "/upload"
@@ -333,6 +343,13 @@ func (s *Server) handleStreamAudio(w http.ResponseWriter, r *http.Request) {
 
 	stat, err := f.Stat()
 	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if song.FileSize > 0 && stat.Size() != song.FileSize {
+		log.Printf("[audio] size mismatch id=%s disk=%d db=%d, resetting to pending", id, stat.Size(), song.FileSize)
+		s.idx.Remove(id)
+		_ = s.st.ResetSongPending(r.Context(), id)
 		http.NotFound(w, r)
 		return
 	}

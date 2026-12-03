@@ -15,6 +15,7 @@ import (
 	"xiaozhi-music-server/internal/index"
 	"xiaozhi-music-server/internal/ingest"
 	"xiaozhi-music-server/internal/metrics"
+	"xiaozhi-music-server/internal/model"
 	"xiaozhi-music-server/internal/store"
 )
 
@@ -85,14 +86,29 @@ func main() {
 	}
 	defer st.Close()
 
-	songs, totalBytes, err := st.LoadAllSongs(context.Background())
+	songs, _, err := st.LoadAllSongs(context.Background())
 	if err != nil {
 		log.Fatalf("[boot] load songs into hot index: %v", err)
 	}
 
+	validSongs := make([]*model.Song, 0, len(songs))
+	var totalBytes int64
+	for _, song := range songs {
+		if ingest.IsSongFileValid(song) {
+			validSongs = append(validSongs, song)
+			totalBytes += song.FileSize
+		} else {
+			log.Printf("[boot] song file missing or size mismatch id=%s title=%q path=%s db_size=%d, resetting to pending",
+				song.ID, song.Title, song.FilePath, song.FileSize)
+			if resetErr := st.ResetSongPending(context.Background(), song.ID); resetErr != nil {
+				log.Printf("[boot] reset pending failed id=%s: %v", song.ID, resetErr)
+			}
+		}
+	}
+
 	idx := index.New()
-	idx.Load(songs)
-	log.Printf("[boot] loaded %d songs (%.2f MB) into memory index", len(songs), float64(totalBytes)/(1024*1024))
+	idx.Load(validSongs)
+	log.Printf("[boot] loaded %d songs (%.2f MB) into memory index", len(validSongs), float64(totalBytes)/(1024*1024))
 
 	pb := metrics.NewPlayBuffer(st)
 	defer pb.Close()

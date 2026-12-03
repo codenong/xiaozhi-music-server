@@ -106,14 +106,36 @@ func shardTrackPath(tracksDir, id, ext string) string {
 	return filepath.Join(tracksDir, id+ext)
 }
 
+func IsSongFileValid(song *model.Song) bool {
+	if song == nil || song.Status != "ready" || song.FilePath == "" || song.FileSize <= MinAudioBytes {
+		return false
+	}
+	stat, err := os.Stat(song.FilePath)
+	if err != nil || !stat.Mode().IsRegular() {
+		return false
+	}
+	return stat.Size() == song.FileSize
+}
+
 func (ing *Ingester) SaveUpload(ctx context.Context, id string, body io.Reader, expectedLen int64) (*model.Song, bool, error) {
 	song, err := ing.st.GetSongByID(ctx, id)
 	if err != nil {
 		return nil, false, err
 	}
 	if song.Status == "ready" {
-		ing.idx.Upsert(song)
-		return song, true, nil
+		if IsSongFileValid(song) {
+			ing.idx.Upsert(song)
+			return song, true, nil
+		}
+		log.Printf("[upload] ready song missing or size mismatch on disk id=%s path=%s db_size=%d, resetting to pending",
+			id, song.FilePath, song.FileSize)
+		ing.idx.Remove(id)
+		if resetErr := ing.st.ResetSongPending(ctx, id); resetErr != nil {
+			return nil, false, resetErr
+		}
+		song.Status = "pending"
+		song.FilePath = ""
+		song.FileSize = 0
 	}
 
 	tmpPath := filepath.Join(ing.cfg.TmpDir(), fmt.Sprintf("%s.%s.tmp", id, randomSuffix()))
